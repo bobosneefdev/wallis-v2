@@ -66,6 +66,7 @@ fetch https://github.com/ggml-org/llama.cpp/archive/dd002b91f583af0b80140f9a140d
 mkdir /tmp/llama-src && tar -xzf /tmp/wallis-download --strip-components=1 -C /tmp/llama-src
 (cd /tmp/llama-src && cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_VULKAN=ON \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
   && cmake --build build --target llama-server -j"$(nproc)")
 mkdir -p /opt/wallis/tools/llama
 cp -a /tmp/llama-src/build/bin/. /opt/wallis/tools/llama/
