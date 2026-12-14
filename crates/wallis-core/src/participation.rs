@@ -19,6 +19,24 @@ pub fn should_consider(turn: &Turn, state: &State, now_ms: u64) -> bool {
     state.pending == 0 && now_ms >= state.next_consider_at_ms
 }
 
+/// How a heard line addresses him: named, a short acknowledgement that needs no answer, a reply from the person he just answered, or open talk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Address { Direct, Backchannel, Followup, Open }
+
+/// Pure acknowledgements. Answers such as "yeah" or "no" are not here: they may reply to something he asked.
+const FILLER: [&str; 19] = ["mhm", "hmm", "mm", "uh", "um", "huh", "ok", "okay", "right", "oh", "ah", "wow", "lol", "haha", "cool", "nice", "alright", "gotcha", "ooh"];
+
+/// True for one to three filler words ("mhm", "uh huh", "oh okay"): talk that needs no reply.
+pub fn is_backchannel(text: &str) -> bool {
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    !words.is_empty() && words.len() <= 3 && words.iter().all(|word| FILLER.contains(&word.as_str()))
+}
+
+/// `followup`: the speaker is who he just answered, inside the follow-up window.
+pub fn classify(said: &str, followup: bool) -> Address {
+    if sounds_like_wallis(said) { Address::Direct } else if is_backchannel(said) { Address::Backchannel } else if followup { Address::Followup } else { Address::Open }
+}
+
 /// American Soundex: first letter plus three consonant-class digits, so words that sound alike share a code.
 fn soundex(word: &str) -> Option<String> {
     let class = |c: char| match c { 'b' | 'f' | 'p' | 'v' => '1', 'c' | 'g' | 'j' | 'k' | 'q' | 's' | 'x' | 'z' => '2', 'd' | 't' => '3', 'l' => '4', 'm' | 'n' => '5', 'r' => '6', 'h' | 'w' => '-', _ => '0' };
@@ -64,6 +82,17 @@ mod tests {
         let replied = State { last_reply_user: Some("Jake"), last_reply_at_ms: 500, ..state };
         assert!(should_consider(&turn, &replied, 1000));
         assert!(!should_consider(&Turn { mode: Mode::Text, ..turn }, &replied, 1000));
+    }
+
+    #[test]
+    fn lines_are_named_acknowledged_followed_up_or_open() {
+        assert_eq!(classify("hey wallis what's up", true), Address::Direct);
+        assert_eq!(classify("Mhm.", true), Address::Backchannel, "an acknowledgement needs no reply even from who he just answered");
+        assert_eq!(classify("uh huh, okay", false), Address::Backchannel);
+        assert_eq!(classify("yeah", true), Address::Followup, "may answer his question");
+        assert_eq!(classify("yeah", false), Address::Open);
+        assert_eq!(classify("okay so what about dinner", false), Address::Open, "more than filler");
+        assert_eq!(classify("", false), Address::Open);
     }
 
     #[test]

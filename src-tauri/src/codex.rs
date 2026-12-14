@@ -71,7 +71,11 @@ pub async fn codex_models(app: tauri::AppHandle) -> Result<Vec<catalog::CodexMod
         let credentials = codex_auth::fresh(&role_dir(&app_data, ROLES[0]))?;
         // The second role shares the account; keep its copy as current as the first.
         codex_auth::store(&role_dir(&app_data, ROLES[1]), &credentials)?;
-        catalog::parse_codex_catalog(&codex_auth::fetch_catalog(&credentials)?)
+        let models = catalog::parse_codex_catalog(&codex_auth::fetch_catalog(&credentials)?)?;
+        // Pi only ships models it knew at release; the WSL runtime overlays the rest from this copy (see `pi_config::overlay_codex_models`).
+        let saved = serde_json::to_string(&models).map_err(|error| error.to_string())?;
+        std::fs::write(app_data.join(wallis_core::pi_config::CODEX_CATALOG), saved).map_err(|error| format!("Unable to save the model list: {error}"))?;
+        Ok(models)
     }).await.map_err(|error| error.to_string())?
 }
 

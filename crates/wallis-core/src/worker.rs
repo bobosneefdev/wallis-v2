@@ -46,8 +46,8 @@ mod tests {
         std::fs::create_dir_all(data.join("workspace")).unwrap();
         let ran = run_next(&jobs, &mut fake, &mut || Err("Pi missing".into()), Duration::from_secs(1), &data).unwrap();
         assert_eq!(ran.map(|job| job.id), Some(id));
-        let finished = jobs.take_finished().unwrap();
-        assert_eq!((finished.len(), finished[0].status.as_str(), finished[0].result.as_deref()), (1, "failed", Some("Pi missing")));
+        let finished = jobs.take_finished().unwrap().unwrap();
+        assert_eq!((finished.status.as_str(), finished.result.as_deref()), ( "failed", Some("Pi missing")));
         assert!(run_next(&jobs, &mut fake, &mut || Err("x".into()), Duration::from_secs(1), &data).unwrap().is_none());
         std::fs::remove_dir_all(data).unwrap();
     }

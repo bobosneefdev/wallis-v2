@@ -10,12 +10,13 @@ use sha2::{Digest, Sha256};
 
 pub const SYNC_FILES: &[&str] = &["profile.json", "pi/realtime/auth.json", "pi/realtime/models.json", "pi/worker/auth.json", "pi/worker/models.json"];
 #[derive(Serialize, Deserialize)]
-pub struct Bootstrap { pub config: WallisConfig, pub roles: Roles, pub files: BTreeMap<String,String> }
+pub struct Bootstrap { #[serde(default)] pub catalog: Vec<crate::catalog::CodexModel>, pub config: WallisConfig, pub roles: Roles, pub files: BTreeMap<String,String> }
 impl Bootstrap {
     pub fn read(data: &Path, config: WallisConfig) -> Result<Self, String> {
         let roles: Roles = serde_json::from_slice(&std::fs::read(data.join("roles.json")).map_err(|_| "Choose the realtime and worker models first.".to_string())?).map_err(|e|e.to_string())?;
         let files = SYNC_FILES.iter().filter_map(|name| std::fs::read_to_string(data.join(name)).ok().map(|s|(name.to_string(),s))).collect();
-        Ok(Self { config, roles, files })
+        let catalog = std::fs::read(data.join(crate::pi_config::CODEX_CATALOG)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        Ok(Self { config, roles, files, catalog })
     }
 }
 fn wsl() -> Command {

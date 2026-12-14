@@ -67,6 +67,7 @@ fn prepare(init: &Bootstrap) -> Result<(), String> {
         let dir = data.join("pi").join(name);
         write(&dir.join("settings.json"), &json!({"shellPath":"/bin/bash","npmCommand":["/opt/wallis/tools/bun/bun"],"packages":role.packages}).to_string())?;
         write(&dir.join("wallis.ts"), wallis_core::pi::EXTENSION)?;
+
     }
     // Seed only once: deleted or customized stock commands must stay that way.
     if !data.join(".mods-seeded").exists() {
@@ -204,7 +205,7 @@ impl Server {
 fn self_check() -> Result<(),String> {
     #[cfg(target_os = "linux")]
     std::env::set_current_dir("/root").map_err(|e|e.to_string())?;
-    let init = Bootstrap { config: WallisConfig::default(), roles: Roles::default(), files: Default::default() };
+    let init = Bootstrap { config: WallisConfig::default(), roles: Roles::default(), catalog: Vec::new(), files: Default::default() };
     prepare(&init)?;
     let data = Path::new(DATA);
     wallis_core::pi_config::install_packages("/opt/wallis/tools/pi/pi", &data.join("pi/realtime"), &wallis_core::pi_config::with_persona(&[]))?;
@@ -234,11 +235,15 @@ fn main() {
     if let Err(error) = serve() { eprintln!("wallis: {error}"); std::process::exit(1); }
 }
 fn serve() -> Result<(), String> {
+    use wallis_core::pi_config;
+    const BUILTINS: &str = "/opt/wallis/tools/pi/codex-ids.json";
     if std::env::args().any(|arg|arg == "--self-check") { return self_check(); }
     if std::env::args().any(|arg| arg == "--provision") {
         let layout = Layout("/opt/wallis".into());
         wallis_core::provision::ensure_all(&layout,"parakeet-0.6b-v3-int8",std::env::var("HF_TOKEN").ok().as_deref(),&|s| eprintln!("{s}"))?;
-        return Ok(());
+        // Discover once in the clean image, never by running Pi as root in a user workspace.
+        let ids = pi_config::builtin_model_ids("/opt/wallis/tools/pi/pi", pi_config::CODEX)?;
+        return std::fs::write(BUILTINS, json!(ids).to_string()).map_err(|e| e.to_string());
     }
     #[cfg(target_os = "linux")]
     let _lock = {
@@ -249,7 +254,16 @@ fn serve() -> Result<(), String> {
     };
     println!("{}", json!({"claimed":true})); std::io::stdout().flush().map_err(|e|e.to_string())?;
     let stdin = std::io::stdin(); let mut lines = stdin.lock().lines();
-    let init: Bootstrap = serde_json::from_str(&lines.next().ok_or("Missing bootstrap.")?.map_err(|e|e.to_string())?).map_err(|e| e.to_string())?;
+    let mut init: Bootstrap = serde_json::from_str(&lines.next().ok_or("Missing bootstrap.")?.map_err(|e|e.to_string())?).map_err(|e| e.to_string())?;
+    if !init.catalog.is_empty() {
+        let ids = serde_json::from_slice(&std::fs::read(BUILTINS).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        for role in ["realtime", "worker"] {
+            let body = init.files.entry(format!("pi/{role}/models.json")).or_insert_with(|| "{}".into());
+            let mut root = serde_json::from_str(body).map_err(|e| e.to_string())?;
+            pi_config::overlay_codex_models(&mut root, &init.catalog, &ids)?;
+            *body = root.to_string();
+        }
+    }
     prepare(&init)?;
     for (name,role) in [("realtime",&init.roles.realtime),("worker",&init.roles.worker)] {
         let dir = Path::new(DATA).join("pi").join(name);

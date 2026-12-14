@@ -44,6 +44,30 @@ impl Segmenter {
     }
 }
 
+/// A tick counts as voice only when a fifth of its samples clear the noise floor, so a click, breath or bump never adds up.
+fn voiced(pcm: &[i16]) -> bool { pcm.iter().filter(|s| s.saturating_abs() >= MIN_AMPLITUDE).count() * 5 >= pcm.len().max(1) }
+/// Quiet ticks in a row that end a run of talking; shorter gaps are word breaks and keep the count.
+const GAP_TICKS: u8 = 3;
+
+/// Decides when someone has talked over Wallis long enough to cut him off. Per speaker: voiced time since they started.
+#[derive(Default)]
+pub struct BargeIn(HashMap<u32, (u64, u8)>);
+
+impl BargeIn {
+    /// Feeds one tick of the people heard. True once any one of them has talked for `barge_ms`; 0 disables it.
+    pub fn tick(&mut self, speaking: &[(u32, &[i16])], barge_ms: u64) -> bool {
+        if barge_ms == 0 { self.0.clear(); return false; }
+        for (speaker, pcm) in speaking {
+            let (ms, gap) = self.0.entry(*speaker).or_default();
+            if voiced(pcm) { *ms += TICK_MS; *gap = 0; } else { *gap = gap.saturating_add(1); }
+        }
+        for (speaker, (_, gap)) in self.0.iter_mut() { if !speaking.iter().any(|(s, _)| s == speaker) { *gap = gap.saturating_add(1); } }
+        self.0.retain(|_, (_, gap)| *gap < GAP_TICKS);
+        self.0.values().any(|(ms, _)| *ms >= barge_ms)
+    }
+    pub fn reset(&mut self) { self.0.clear(); }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +123,25 @@ mod tests {
         let out: Vec<_> = (0..8).flat_map(|_| segmenter.tick(&[], &[7])).collect();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].pcm.len(), 20 * 1920);
+    }
+
+    #[test]
+    fn barge_in_needs_sustained_voice_and_respects_the_setting() {
+        let mut click = [0i16; 1920]; click[0] = 20_000;
+        let (mut barge, ticks) = (BargeIn::default(), |barge: &mut BargeIn, n: usize, pcm: &[i16], ms| (0..n).map(|_| barge.tick(&[(7, pcm)], ms)).last().unwrap());
+        assert!(!ticks(&mut barge, 100, &LOUD, 0), "0 means never");
+        assert!(!ticks(&mut barge, 100, &click, 100), "clicks are not speech");
+        assert!(!ticks(&mut barge, 100, &QUIET, 100), "room noise is not speech");
+        assert!(!ticks(&mut barge, 9, &LOUD, 200) && barge.tick(&[(7, &LOUD)], 200), "200 ms is 10 voiced ticks");
+        barge.reset();
+        ticks(&mut barge, 5, &LOUD, 200);
+        assert!(!barge.tick(&[], 200) && !barge.tick(&[(7, &QUIET)], 200), "a word break keeps the count");
+        assert!(!ticks(&mut barge, 4, &LOUD, 200) && barge.tick(&[(7, &LOUD)], 200));
+        barge.reset();
+        ticks(&mut barge, 9, &LOUD, 200);
+        for _ in 0..GAP_TICKS { barge.tick(&[], 200); }
+        assert!(!barge.tick(&[(7, &LOUD)], 200), "a long gap starts over");
+        let mut barge = BargeIn::default();
+        assert!(!(0..9).any(|_| barge.tick(&[(1, &LOUD), (2, &LOUD)], 200)), "speakers do not add up");
     }
 }

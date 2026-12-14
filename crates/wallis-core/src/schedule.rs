@@ -2,7 +2,7 @@
 //! A reminder is only a note to his future self; what he does when it fires is up to him, so the same
 //! mechanism covers "be right back", "check on the build in an hour" and "remind Jake about the dentist".
 use chrono::{Local, TimeZone};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_MINUTES: f64 = 7.0 * 24.0 * 60.0;
@@ -85,12 +85,9 @@ impl Reminders {
         rows.collect::<Result<_, _>>().map_err(|error| error.to_string())
     }
 
-    /// Removes and returns everything due, oldest first. Removal is the claim: a reminder fires at most once, even across a crash.
-    pub fn take_due(&self, now: i64) -> Result<Vec<Reminder>, String> {
-        let mut statement = self.0.prepare(&format!("DELETE FROM reminders WHERE due_at <= ?1 RETURNING {COLUMNS}")).map_err(|error| error.to_string())?;
-        let mut due = statement.query_map(params![now], row).map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-        due.sort_by_key(|reminder| (reminder.due_at, reminder.id));
-        Ok(due)
+    /// Claim one reminder at a time so live conversation can resume between reminders.
+    pub fn take_due(&self, now: i64) -> Result<Option<Reminder>, String> {
+        self.0.query_row(&format!("DELETE FROM reminders WHERE id=(SELECT id FROM reminders WHERE due_at <= ?1 ORDER BY due_at, id LIMIT 1) RETURNING {COLUMNS}"), params![now], row).optional().map_err(|e| e.to_string())
     }
 }
 
@@ -104,9 +101,9 @@ mod tests {
         let late = store.add(1000, 20.0, "later", 1, 2, None, 0).unwrap();
         let soon = store.add(1000, 10.0, "groceries", 1, 2, Some(7), 0).unwrap();
         assert_eq!((soon.due_at, late.due_at), (1600, 2200));
-        assert!(store.take_due(1599).unwrap().is_empty());
-        assert_eq!(store.take_due(5000).unwrap().iter().map(|r| r.note.as_str()).collect::<Vec<_>>(), ["groceries", "later"]);
-        assert!(store.take_due(5000).unwrap().is_empty());
+        assert!(store.take_due(1599).unwrap().is_none());
+        assert_eq!([(); 2].map(|_| store.take_due(5000).unwrap().unwrap().note), ["groceries", "later"]);
+        assert!(store.take_due(5000).unwrap().is_none());
     }
 
     #[test]

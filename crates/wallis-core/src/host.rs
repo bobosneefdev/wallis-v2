@@ -47,7 +47,22 @@ pub struct Host<'a, D: Discord> {
 }
 
 /// Sentences that may wait to be spoken before `say` pushes back.
-pub const MAX_QUEUED_SPEECH: usize = 4;
+pub const MAX_QUEUED_SPEECH: usize = 2;
+/// Characters one `say` may carry. NeuTTS runs near real time, so longer lines are many seconds of audio nobody can interrupt cheaply.
+pub const MAX_SPEECH_CHARS: usize = 300;
+
+/// Tool feedback, not a speech failure: refusing a line here never triggers playback recovery.
+pub fn check_speech(text: &str) -> Result<(), String> {
+    let chars = text.chars().count();
+    if text.trim().is_empty() { return Err("`text` is empty. Pass one short sentence to speak.".into()) }
+    if chars > MAX_SPEECH_CHARS { return Err(format!("That line is {chars} characters; `say` takes at most {MAX_SPEECH_CHARS}. Say a shorter line now. Use `message` for anything long.")) }
+    Ok(())
+}
+
+/// Speech is spoken in order, so a long queue means he is talking about the past. Make him catch up instead of piling on.
+pub fn speech_backlog(pending: usize) -> String {
+    format!("You already have {pending} sentences waiting to be spoken, so you are falling behind the conversation. Let it play and skip. Call stop_speaking only if it is stale or someone asked you to stop.")
+}
 
 /// The profile fields Wallis may change. The name is not among them, and readers force his first name anyway.
 const PROFILE_FIELDS: [&str; 8] = ["age", "pronouns", "location", "occupation", "tagline", "bio", "lookingFor", "funFact"];
@@ -97,9 +112,7 @@ impl<D: Discord> Host<'_, D> {
             "skip_audio" => self.discord.skip_audio().map(|_| "Skipped track.".into()),
             "stop_audio" => self.discord.stop_audio().map(|_| "Music stopped.".into()),
             "volume" => call.args.get("percent").and_then(Value::as_u64).filter(|p| *p <= 100).ok_or_else(|| "Volume must be 0–100.".to_string()).and_then(|p| self.discord.volume(p as u32)).map(|_| "Volume changed.".into()),
-            // Speech is spoken in order, so a long queue means he is talking about the past. Make him catch up instead of piling on.
-            "say" if self.discord.pending_speech() >= MAX_QUEUED_SPEECH => Err(format!("You already have {} sentences waiting to be spoken, so you are falling behind the conversation. Call stop_speaking, then say one short line that fits what is happening now.", self.discord.pending_speech())),
-            "say" => self.discord.say(&text("text")).map(|_| "Queued for speech. Playback failures recover automatically.".to_string()),
+            "say" => check_speech(&text("text")).and_then(|_| match self.discord.pending_speech() { n if n >= MAX_QUEUED_SPEECH => Err(speech_backlog(n)), _ => self.discord.say(&text("text")) }).map(|_| "Queued for speech. Playback failures recover automatically.".to_string()),
             "stop_speaking" => self.discord.stop_speaking().map(|_| "Stopped speaking.".into()),
             "update_profile" => update_profile(&self.profile, &call.args),
             "tune" => call.args.as_object().ok_or_else(|| "Pass the settings to change.".to_string()).and_then(|changes| crate::tuning::update(self.data(), changes))
@@ -133,7 +146,7 @@ impl<D: Discord> Host<'_, D> {
             "delegate" => {
                 let (task, context) = (text("task"), text("context"));
                 if task.is_empty() { Err("`task` is required.".into()) } else {
-                    self.jobs.enqueue_scoped(&format!("{task}\n\nContext:\n{context}"), &channel, self.guild, self.user, self.origin).map(|id| format!("Queued as job {id}. The user does not see the worker: the full result comes back to you privately as a `[job finished]` message, and you tell them yourself. Say briefly that you are on it, then carry on."))
+                    self.jobs.enqueue_scoped(&format!("{task}\n\nContext:\n{context}"), &channel, self.guild, self.user, self.origin, self.discord.voice_channel()).map(|id| format!("Queued as job {id}. The user does not see the worker: the full result comes back to you privately as a `[job finished]` message, and you tell them yourself. Say briefly that you are on it, then carry on."))
                 }
             }
             other => Err(format!("Unknown tool {other:?}.")),
@@ -148,7 +161,7 @@ mod tests {
     use serde_json::json;
 
     #[derive(Default)]
-    struct Fake { stopped: bool, spoken: Vec<String>, posted: Vec<(String, String)>, joined: Vec<Option<u64>>, left: bool, in_call: Option<u64>, music: Vec<String> }
+    struct Fake { pending: usize, stopped: bool, spoken: Vec<String>, posted: Vec<(String, String)>, joined: Vec<Option<u64>>, left: bool, in_call: Option<u64>, music: Vec<String> }
     impl Discord for Fake {
         fn say(&mut self, text: &str) -> Result<(), String> { self.spoken.push(text.into()); Ok(()) }
         fn stop_speaking(&mut self) -> Result<(), String> { self.stopped = true; self.spoken.clear(); Ok(()) }
@@ -157,6 +170,7 @@ mod tests {
         fn join(&mut self, channel: Option<u64>) -> Result<u64, String> { self.joined.push(channel); self.in_call = Some(channel.unwrap_or(5)); Ok(channel.unwrap_or(5)) }
         fn leave(&mut self) -> Result<(), String> { self.left = true; self.in_call = None; Ok(()) }
         fn voice_channel(&self) -> Option<u64> { self.in_call }
+        fn pending_speech(&self) -> usize { self.pending }
         fn queue(&mut self, path: &Path, title: &str) -> Result<(), String> { self.music.push(format!("queue:{}:{title}", path.display())); Ok(()) }
         fn queue_list(&mut self) -> Result<String, String> { Ok(self.music.join("\n")) }
         fn skip_audio(&mut self) -> Result<(), String> { self.music.push("skip".into()); Ok(()) }
@@ -202,6 +216,20 @@ mod tests {
         assert!(host.discord.stopped && host.discord.spoken.is_empty());
         host.handle(call("say", json!({ "text": "Changed my mind." })));
         assert_eq!(host.discord.spoken, ["Changed my mind."]);
+    }
+
+    #[test]
+    fn say_refuses_empty_long_and_backlogged_lines_with_advice() {
+        let (mut fake, jobs, reminders) = (Fake::default(), Jobs::open(":memory:").unwrap(), Reminders::open(":memory:").unwrap());
+        let mut host = Host { discord: &mut fake, jobs: &jobs, reminders: &reminders, guild: 1, user: 2, write_channels: vec![], skipped: false, origin: 0, profile: PathBuf::new() };
+        assert!(host.handle(call("say", json!({ "text": "  " }))).starts_with("Failed: `text` is empty"));
+        assert!(host.handle(call("say", json!({ "text": "x".repeat(MAX_SPEECH_CHARS + 1) }))).contains("Say a shorter line"));
+        assert!(host.handle(call("say", json!({ "text": "x".repeat(MAX_SPEECH_CHARS) }))).starts_with("Queued"));
+        host.discord.pending = MAX_QUEUED_SPEECH - 1;
+        assert!(host.handle(call("say", json!({ "text": "ok" }))).starts_with("Queued"));
+        host.discord.pending = MAX_QUEUED_SPEECH;
+        assert!(host.handle(call("say", json!({ "text": "ok" }))).contains("Call stop_speaking"));
+        assert_eq!(host.discord.spoken.len(), 2, "refused lines must never reach the speech queue");
     }
 
     #[test]

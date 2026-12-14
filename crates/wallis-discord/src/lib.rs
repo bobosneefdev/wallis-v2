@@ -23,7 +23,7 @@ use twilight_model::id::Id;
 use twilight_model::channel::message::Embed;
 use twilight_util::builder::command::CommandBuilder;
 use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder, EmbedFieldBuilder};
-use wallis_core::utterance::Segmenter;
+use wallis_core::utterance::{BargeIn, Segmenter};
 use wallis_core::media::MAX_SOURCES;
 
 /// Reads Wallis' profile as JSON each time it is asked for, so changes he makes to himself show up at once.
@@ -187,18 +187,18 @@ impl Out {
     }
 
     pub(crate) fn speak_retry(&self, guild: u64, text: &str, retried: bool) -> Result<(), String> {
-        let call = self.songbird.get(Id::<GuildMarker>::new(guild)).ok_or("Wallis is not in a voice channel.")?;
-        if text.trim().is_empty() || text.chars().count() > 16_000 { return Err("Speech must contain 1–16000 characters.".into()); }
+        wallis_core::host::check_speech(text)?;
+        let call = self.songbird.get(Id::<GuildMarker>::new(guild)).ok_or("Wallis is not in a voice channel. Call join_call to speak, or answer with `message`.")?;
         self.runtime.block_on(async {
-            let end = self.music.speaking(guild).await;
+            let end = self.music.speaking(guild).await?;
             let speech = Speech { text: text.into(), tuning: Arc::new(Mutex::new(wallis_core::tuning::current())), send: self.send.clone(), guild, generation: end.generation, retried, reported: Default::default() };
             let mut track = songbird::tracks::Track::new(Input::Lazy(Box::new(speech.clone())));
             // Register before enqueueing: a lazy source can fail as soon as it starts.
             track.events.add_event(songbird::events::EventData::new(Event::Track(songbird::events::TrackEvent::Error), speech), std::time::Duration::ZERO);
             track.events.add_event(songbird::events::EventData::new(Event::Track(songbird::events::TrackEvent::End), end), std::time::Duration::ZERO);
             call.lock().await.enqueue_with_preload(track, None);
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Joins `channel`, or the voice channel `user` is in, and starts listening. Returns the channel id.
@@ -265,17 +265,18 @@ impl Out {
 
     /// Stops current and queued speech when Wallis chooses to interrupt himself.
     pub fn stop_speaking(&self, guild: u64) {
-        self.runtime.block_on(cut_off_speech(&self.songbird, &self.music, guild));
+        self.runtime.block_on(cut_off_speech(&self.songbird, &self.music, guild, false));
     }
 }
 
 type Send = Arc<dyn Fn(Incoming) + std::marker::Send + Sync>;
 
-struct Receive { guild: u64, channel: u64, settings: Settings, send: Send, ssrc: Mutex<HashMap<u32, u64>>, segmenter: Mutex<Segmenter>, cache: Arc<DefaultInMemoryCache>, songbird: Arc<Songbird>, music: Arc<music::Player>, talking: Mutex<HashMap<u32, u64>> }
+struct Receive { guild: u64, channel: u64, settings: Settings, send: Send, ssrc: Mutex<HashMap<u32, u64>>, segmenter: Mutex<Segmenter>, cache: Arc<DefaultInMemoryCache>, songbird: Arc<Songbird>, music: Arc<music::Player>, talking: Mutex<BargeIn> }
 
-/// Cuts off current and queued speech (not music), whether Wallis chose to or someone talked over him.
-async fn cut_off_speech(songbird: &Songbird, music: &music::Player, guild: u64) {
-    music.reset_speech(guild).await;
+/// Cuts off current and queued speech (never music), whether Wallis chose to or someone talked over him (`interrupted`).
+/// After a barge-in the model's in-flight lines are stale, so new speech is refused until the brain sees fresh speech.
+async fn cut_off_speech(songbird: &Songbird, music: &music::Player, guild: u64, interrupted: bool) {
+    music.reset_speech(guild, interrupted).await;
     if let Some(call) = songbird.get(Id::<GuildMarker>::new(guild)) { call.lock().await.queue().stop(); }
 }
 
@@ -295,7 +296,7 @@ impl VoiceHandler for Rejoin {
         tokio::spawn(async move {
             let Some(call) = songbird.get(guild) else { return };
             if call.lock().await.current_channel() != Some(channel) { return; }
-            cut_off_speech(&songbird, &music, guild.0.get()).await;
+            cut_off_speech(&songbird, &music, guild.0.get(), false).await;
             for attempt in 1..=3 {
                 let _ = call.lock().await.leave().await;
                 // Discord echoes the leave; a join sent before that echo arrives would be cancelled by it.
@@ -323,18 +324,19 @@ impl VoiceHandler for SharedReceive {
             EventContext::VoiceTick(tick) => {
                 let heard: Vec<(u32, &[i16])> = tick.speaking.iter().filter_map(|(ssrc, data)| data.decoded_voice.as_deref().map(|pcm| (*ssrc, pcm))).collect();
                 let silent: Vec<u32> = tick.silent.iter().copied().collect();
-                // Talking over him long enough (`bargeInMs`, 0 = never) cuts him off; he is told through the transcript that he was interrupted.
-                let barge_in = wallis_core::tuning::current().barge_in_ms as u64;
+                // Talking over him long enough (`bargeInMs`, 0 = never) cuts him off. Only allow-listed voices count, and only while he is
+                // speaking: music alone is never cut, and the model learns of the interruption from the transcript.
+                let pending = this.music.pending_speech(this.guild).await;
                 let talked_over = {
-                    let mut talking = this.talking.lock().expect("talking map poisoned");
-                    talking.retain(|ssrc, _| heard.iter().any(|(s, _)| s == ssrc));
-                    let loud = |pcm: &[i16]| pcm.iter().any(|s| s.saturating_abs() >= 500);
-                    heard.iter().any(|(ssrc, pcm)| { let ms = talking.entry(*ssrc).or_default(); *ms = if loud(pcm) { *ms + 20 } else { 0 }; barge_in > 0 && *ms >= barge_in })
+                    let users = this.ssrc.lock().expect("ssrc map poisoned");
+                    let voices: Vec<(u32, &[i16])> = heard.iter().filter(|(ssrc, _)| users.get(ssrc).is_some_and(|user| allowed(&this.settings.allowed_users, *user))).copied().collect();
+                    let barge_in = if pending > 0 { wallis_core::tuning::current().barge_in_ms as u64 } else { 0 };
+                    this.talking.lock().expect("talking map poisoned").tick(&voices, barge_in)
                 };
-                if talked_over && this.music.pending_speech(this.guild).await > 0 {
-                    this.talking.lock().expect("talking map poisoned").clear();
-                    wallis_core::stats::log("barge", format!("talked over for {barge_in} ms; speech cut off"));
-                    cut_off_speech(&this.songbird, &this.music, this.guild).await;
+                if talked_over {
+                    this.talking.lock().expect("talking map poisoned").reset();
+                    wallis_core::stats::log("barge", format!("talked over for {} ms; speech cut off", wallis_core::tuning::current().barge_in_ms));
+                    cut_off_speech(&this.songbird, &this.music, this.guild, true).await;
                 }
                 let finished = this.segmenter.lock().expect("segmenter poisoned").tick(&heard, &silent);
                 for utterance in finished {
