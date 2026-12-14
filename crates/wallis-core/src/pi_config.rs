@@ -46,12 +46,62 @@ pub fn write_settings(dir: &Path, packages: &[String], settings: Value) -> Resul
 pub fn write_provider(dir: &Path, base_url: &str, api_key: &str, models: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let list: Vec<Value> = models.iter().map(|id| json!({ "id": id, "reasoning": true })).collect();
-    write(&dir.join("models.json"), &json!({ "providers": { CUSTOM: { "baseUrl": base_url, "api": "openai-completions", "models": list } } }))?;
+    let models_path = dir.join("models.json");
+    let mut models = read_object(&models_path)?;
+    models.as_object_mut().ok_or("Pi models.json is not an object.")?.entry("providers").or_insert_with(|| json!({})).as_object_mut().ok_or("Pi models.json providers is not an object.")?
+        .insert(CUSTOM.into(), json!({ "baseUrl": base_url, "api": "openai-completions", "models": list }));
+    write(&models_path, &models)?;
     let path = dir.join("auth.json");
     let mut root = read_object(&path)?;
     let map = root.as_object_mut().ok_or("Pi auth.json is not an object.")?;
     if api_key.is_empty() { map.remove(CUSTOM); } else { map.insert(CUSTOM.into(), json!({ "type": "api_key", "key": api_key })); }
     write(&path, &root)
+}
+
+/// Pi's built-in ChatGPT provider and where the signed-in account's live catalog is kept (synced from Windows; see `wsl::SYNC_FILES`).
+pub const CODEX: &str = "openai-codex";
+pub const CODEX_CATALOG: &str = "codex-models.json";
+
+/// Ids Pi itself ships for `provider`, read offline from a pristine config dir so neither our overlay nor a cached pi.dev overlay counts.
+pub fn builtin_model_ids(pi_program: &str, provider: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let scratch = std::env::temp_dir().join(format!("wallis-pi-builtin-{}", std::process::id()));
+    std::fs::create_dir(&scratch).map_err(|error| error.to_string())?;
+    // Pi lists only providers with credentials. A placeholder OAuth entry makes the built-in list appear; `--offline` never sends it anywhere.
+    std::fs::write(scratch.join("auth.json"), json!({ provider: { "type": "oauth", "access": "x", "refresh": "x", "expires": 99_999_999_999_999u64, "accountId": "x" } }).to_string()).map_err(|error| error.to_string())?;
+    let output = Command::new(pi_program).args(["--offline", "--list-models"]).env("PI_CODING_AGENT_DIR", &scratch).stdin(Stdio::null()).output();
+    std::fs::remove_dir_all(&scratch).ok();
+    let output = output.map_err(|error| format!("Unable to run Pi: {error}"))?;
+    if !output.status.success() { return Err(format!("Pi could not list models: {}", String::from_utf8_lossy(&output.stderr).trim())); }
+    // Pi prints a table (`provider  model  ...`) on stdout, or on stderr in some builds.
+    let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    let ids: std::collections::BTreeSet<String> = text.lines().filter_map(|line| { let mut cols = line.split_whitespace(); (cols.next()? == provider).then(|| cols.next().map(String::from)).flatten() }).collect();
+    if ids.is_empty() { Err(format!("Pi listed no {provider} models; refusing to guess which ones it already knows.")) } else { Ok(ids) }
+}
+
+/// Models Pi 1.2.0 can be told about safely: a plain id that cannot carry anything but a model name into `models.json`.
+fn plausible_model(model: &crate::catalog::CodexModel) -> bool {
+    (1..=100).contains(&model.id.len()) && model.id.chars().all(|c| c.is_ascii_alphanumeric() || "-._:".contains(c)) && !model.efforts.is_empty()
+}
+
+/// Makes ChatGPT models the backend lists but Pi does not ship usable, without a Wallis or Pi update.
+/// Adds one `openai-codex` entry per catalog id missing from `builtin` and removes entries a past call added that Pi now ships (a
+/// same-id entry would *replace* Pi's richer built-in definition). Built-ins, other providers, custom endpoints and every other key stay untouched.
+pub fn overlay_codex_models(root: &mut Value, catalog: &[crate::catalog::CodexModel], builtin: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let providers = root.as_object_mut().ok_or("Pi models.json is not an object.")?.entry("providers").or_insert_with(|| json!({})).as_object_mut().ok_or("Pi models.json providers is not an object.")?;
+    let wanted: Vec<Value> = catalog.iter().filter(|model| plausible_model(model) && !builtin.contains(&model.id)).map(|model| {
+        let mut entry = json!({ "id": model.id, "name": model.label, "api": "openai-codex-responses", "baseUrl": "https://chatgpt.com/backend-api", "reasoning": true, "input": if model.vision { json!(["text", "image"]) } else { json!(["text"]) }, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } });
+        if model.context_window > 0 { entry["contextWindow"] = json!(model.context_window); entry["maxTokens"] = json!(128_000.min(model.context_window)); }
+        entry
+    }).collect();
+    let provider = providers.entry(CODEX).or_insert_with(|| json!({}));
+    let provider = provider.as_object_mut().ok_or("Pi models.json openai-codex entry is not an object.")?;
+    if wanted.is_empty() {
+        provider.remove("models");
+        if provider.is_empty() { providers.remove(CODEX); }
+    } else {
+        provider.insert("models".into(), Value::Array(wanted));
+    }
+    Ok(())
 }
 
 /// Installs each package into the role's own Pi dir (Pi runs `--offline`, so this is the only time it touches the network).
@@ -123,6 +173,57 @@ mod tests {
         write_settings(&dir, &[], json!({})).unwrap();
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
         assert_eq!((settings["shellPath"].as_str(), settings["packages"].as_array().map(Vec::len)), (Some("sh"), Some(0)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn codex_overlay_adds_only_models_pi_lacks_and_keeps_everything_else() {
+        let model = |id: &str| crate::catalog::CodexModel { id: id.into(), label: id.into(), description: String::new(), efforts: vec!["low".into()], default_effort: "low".into(), supports_fast: false, context_window: 272_000, vision: true };
+        let dir = std::env::temp_dir().join(format!("wallis-overlay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("models.json"), r#"{"providers":{"custom":{"baseUrl":"http://x/v1","models":[{"id":"m"}]},"openai-codex":{"models":[{"id":"gpt-old"}],"headers":{"a":"b"}}}}"#).unwrap();
+        let known: std::collections::BTreeSet<String> = ["gpt-old".to_string()].into();
+        let overlay = |models: &[crate::catalog::CodexModel], builtin: &std::collections::BTreeSet<String>| {
+            let path = dir.join("models.json");
+            let mut root = read_object(&path).unwrap();
+            overlay_codex_models(&mut root, models, builtin).unwrap();
+            write(&path, &root).unwrap();
+        };
+        overlay(&[model("gpt-old"), model("gpt-new"), model("bad id; rm"), crate::catalog::CodexModel { efforts: vec![], ..model("no-levels") }], &known);
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.join("models.json")).unwrap()).unwrap();
+        let root = read();
+        let ids: Vec<&str> = root["providers"]["openai-codex"]["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["gpt-new"], "known, malformed and level-less models are never written");
+        let entry = &root["providers"]["openai-codex"]["models"][0];
+        assert_eq!((entry["api"].as_str(), entry["contextWindow"].as_u64(), entry["input"][1].as_str()), (Some("openai-codex-responses"), Some(272_000), Some("image")));
+        assert_eq!((root["providers"]["custom"]["models"][0]["id"].as_str(), root["providers"]["openai-codex"]["headers"]["a"].as_str()), (Some("m"), Some("b")), "custom provider and other keys survive");
+        // Pi learns the model in a later release: our entry must go, or it would replace Pi's own definition.
+        overlay(&[model("gpt-new")], &["gpt-new".to_string()].into());
+        assert!(read()["providers"]["openai-codex"].get("models").is_none() && read()["providers"]["custom"].is_object());
+        overlay(&[model("gpt-new")], &Default::default());
+        let codex_block = read()["providers"]["openai-codex"].clone();
+        write_provider(&dir, "http://localhost:1/v1", "", &["z".into()]).unwrap();
+        assert_eq!(read()["providers"]["openai-codex"], codex_block, "writing the custom endpoint leaves the ChatGPT block alone");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Real Pi (any build on PATH): an overlay entry for an unknown id shows up, and built-in ids are detected.
+    #[test]
+    fn overlay_is_accepted_by_a_real_pi() {
+        let Some(pi) = ["pi"].into_iter().find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success())) else { return };
+        let builtin = builtin_model_ids(pi, CODEX).unwrap();
+        assert!(builtin.len() > 2, "{builtin:?}");
+        let dir = std::env::temp_dir().join(format!("wallis-realpi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"openai-codex":{"type":"oauth","access":"x","refresh":"x","expires":99999999999999,"accountId":"x"}}"#).unwrap();
+        let fresh = crate::catalog::CodexModel { id: "gpt-zz-test".into(), label: "ZZ".into(), description: String::new(), efforts: vec!["low".into()], default_effort: "low".into(), supports_fast: false, context_window: 272_000, vision: true };
+        let known = crate::catalog::CodexModel { id: builtin.iter().next().unwrap().clone(), ..fresh.clone() };
+        let mut root = json!({});
+        overlay_codex_models(&mut root, &[fresh, known], &builtin).unwrap();
+        write(&dir.join("models.json"), &root).unwrap();
+        let listed = Command::new(pi).args(["--offline", "--list-models"]).env("PI_CODING_AGENT_DIR", &dir).output().unwrap();
+        let text = String::from_utf8_lossy(&listed.stdout).into_owned() + &String::from_utf8_lossy(&listed.stderr);
+        assert!(text.lines().any(|l| l.starts_with("openai-codex") && l.contains("gpt-zz-test") && l.contains("272K")), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

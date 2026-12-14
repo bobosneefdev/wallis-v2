@@ -17,13 +17,15 @@ struct RawModel {
     #[serde(default)] visibility: String,
     #[serde(default)] priority: i64,
     #[serde(default)] service_tiers: Vec<RawTier>,
+    #[serde(default)] context_window: u64,
+    #[serde(default)] input_modalities: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct RawCatalog { models: Vec<RawModel> }
 
 /// One selectable model: its reasoning levels and whether Fast mode (`priority` service tier) exists.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexModel {
     pub id: String,
@@ -32,6 +34,9 @@ pub struct CodexModel {
     pub efforts: Vec<String>,
     pub default_effort: String,
     pub supports_fast: bool,
+    /// 0 when the backend does not say. Only used to describe models Pi does not know yet.
+    #[serde(default)] pub context_window: u64,
+    #[serde(default)] pub vision: bool,
 }
 
 /// Visible models only, best priority first. Hidden entries (internal review models) never reach the picker.
@@ -45,6 +50,7 @@ pub fn parse_codex_catalog(json: &str) -> Result<Vec<CodexModel>, String> {
         let default_effort = model.default_reasoning_level.filter(|level| efforts.contains(level)).or_else(|| efforts.first().cloned()).unwrap_or_default();
         CodexModel {
             supports_fast: model.service_tiers.iter().any(|tier| tier.id == "priority"),
+            context_window: model.context_window, vision: model.input_modalities.iter().any(|kind| kind == "image"),
             id: model.slug, label: model.display_name, description: model.description, efforts, default_effort,
         }
     }).collect())

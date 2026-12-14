@@ -1,6 +1,6 @@
 # Wallis
 
-A Windows desktop Discord companion built with Tauri, Svelte, Twilight and Songbird. Wallis 0.7.1 runs the bot, agents, local speech, music and browser inside a private **WSL2** distro. Pi runs the realtime and worker agents; Mnemosyne provides local memory.
+A Windows desktop Discord companion built with Tauri, Svelte, Twilight and Songbird. Wallis 0.8.0 runs the bot, agents, local speech, music and browser inside a private **WSL2** distro. Pi runs the realtime and worker agents; Mnemosyne provides local memory.
 
 Install WSL2 before first setup: run `wsl --install --no-distribution` as administrator, restart Windows, then open Wallis. Virtualization must be enabled. First setup downloads a versioned, checksummed Ubuntu 26.04 runtime with CPU speech models and browser tools. It needs several GB of disk space. The Windows desktop manages settings, sign-in and updates; runtime control uses stdin/stdout without a listening port.
 
@@ -45,15 +45,21 @@ CI downloads NeuTTS-2E and NeuCodec from Hugging Face, where both are gated. Add
 
 ## Staying in the conversation
 
-Speech is transcribed the moment someone stops talking, in parallel with whatever Wallis is doing. Transcripts that arrive while he is thinking reach him together in one update, and queued speech is counted: when he is more than four sentences behind, `say` pushes back and he is told to `stop_speaking` and answer only what matters now.
+Wallis keeps one transcription in flight and up to three waiting. When the room outpaces recognition, the oldest waiting audio is dropped. Each prompt or live update takes up to eight fresh lines in spoken order. Acknowledgements like “mhm” and speech over 20 seconds old (even mentions) do not start a turn. Up to six skipped lines from the same call can appear once as context for the next two minutes.
 
-He never works through a backlog. Speech more than 20 seconds old and typed messages more than two minutes old are dropped unless they name him; several messages waiting in one text channel become a single turn. A reply may spend at most 45 seconds waiting on the model before it is stopped, failed model requests retry quickly instead of backing off for a minute, and his last `say` or `message` can end the turn at once (`done`) instead of costing another model call. A long conversation is summarised while he is quiet, not in the middle of someone's turn.
+Wallis sees who addressed him, who is following up, how old the speech is and how much audio is still playing. He can let a reply finish, stay quiet or stop and change course. At most two short lines (300 characters each) can be playing or queued in total. With automatic interruption enabled, sustained speech from an allowed user cuts off TTS. Until a fresh transcript arrives or 20 seconds pass, new lines are refused. Music keeps playing.
+
+A voice turn can take three live updates at least 1.5 seconds apart. Model time is limited to 15 seconds for calls and 45 seconds otherwise, excluding host tools. Wallis checks for idle compaction outside calls. Typed messages waiting in one channel are combined; ordinary text expires after two minutes.
 
 The Home page's **Live log** streams what the runtime is doing, one timestamped line per event, for debugging speed and behaviour: speech recognition time per utterance, every turn's start and end, each model call (latency, time to first token, input/output/cached tokens, tools chosen), tool durations, time to first speech audio, merged and dropped input, retries, compaction, barge-ins, jobs and errors. Filter it by text, copy it, or read the full log since start in `runtime.log` in the Windows app-data folder.
 
 ## Realtime and worker
 
-Wallis (realtime) is the only face people see. `delegate` takes a brief that says what to find and what to bring back; the worker never posts to Discord. Its report returns privately to Wallis as a `[job finished]` turn and he tells you in his own words. `channel_history` lets him read recent messages in a channel. Realtime uses [@smoose/pi-persona](https://pi.dev/packages/@smoose/pi-persona) for a soul and moods; the worker stays a plain coding agent without it.
+Wallis (realtime) is the only face people see. `delegate` takes a brief that says what to find and what to bring back; the worker never posts to Discord. Its report returns privately to Wallis as a `[job finished]` turn and he tells you in his own words. Reports and reminders are claimed one at a time, yielding to waiting speech. If Wallis has moved to another call, the report directs him to use the designated text channel instead. `channel_history` lets him read recent messages in a channel. Realtime uses [@smoose/pi-persona](https://pi.dev/packages/@smoose/pi-persona) for a soul and moods; the worker stays a plain coding agent without it.
+
+## ChatGPT model updates
+
+In Inference, open the Provider tab and choose **Refresh models** while signed in. Select a model for each role and save. On the next runtime start, Wallis adds newly listed compatible ChatGPT models to Pi for both roles. The bundled model definitions and custom endpoint stay intact. Refreshing the list does not change your selections or install code. A change to the sign-in or inference protocol may still need a runtime update.
 
 ## Time
 
@@ -81,7 +87,7 @@ Using the provisioned Python environment, `python crates/wallis-core/py/media_ch
 Build the release image on an Ubuntu host with root privileges:
 
 ```sh
-sudo scripts/rootfs/build.sh target/release/wallis-bot /path/to/output 0.7.1
+sudo scripts/rootfs/build.sh target/release/wallis-bot /path/to/output 0.8.0
 ```
 
 This produces `wallis-rootfs.tar.gz.*` parts and the image checksum after sandbox, browser, mod and real speech roundtrip checks; GitHub caps one release asset at 2 GiB, so reassemble an importable image with `cat wallis-rootfs.tar.gz.[0-9]* > wallis-rootfs.tar.gz` and verify it against the checksum. The release workflow builds the Linux image first, then publishes it with the Windows installer under the matching version tag. Inside an imported test distro, run `/opt/wallis/bin/wallis-bot --self-check` as root for uid/filesystem isolation, browser navigation and a real Bun mod roundtrip. This initializes the workspace; use a disposable test distro. Stage `crates/wallis-core/py/speech_check.py` there and run it with `/opt/wallis/tools/venv/bin/python` as `wallis` to repeat the speech check.

@@ -99,12 +99,18 @@ impl Agent {
             }
             // Past the limit, a live agent aborts and lets Pi settle, so it keeps its context for the next turn.
             // Queued steers survive an abort in Pi, so drop them first: what was said during this turn is stale by now.
-            if !overdue && started.elapsed().saturating_sub(tools) > self.limit {
+            let elapsed = started.elapsed().saturating_sub(tools);
+            if overdue && elapsed > self.limit + Duration::from_secs(2) {
+                return Err("Pi did not settle after abort.".into());
+            }
+            if !overdue && elapsed >= self.limit {
                 overdue = true;
                 log("limit", format!("{} turn passed {} of model time; stopping it", self.role, secs(self.limit)));
                 self.send(&json!({ "type": "clear_queue" }))?; self.abort();
             }
-            for text in steer() { self.send(&json!({ "type": "steer", "message": text }))?; }
+            if !overdue {
+                for text in steer() { self.send(&json!({ "type": "steer", "message": text }))?; }
+            }
             let line = match self.lines.recv_timeout(POLL.min(timeout)) {
                 Ok(line) => { last_event = Instant::now(); line }
                 Err(RecvTimeoutError::Timeout) if last_event.elapsed() < timeout => continue,
@@ -114,7 +120,7 @@ impl Agent {
             if let Some(call) = pi::parse_host_call(&line) {
                 let request_id = call.request_id.clone();
                 let (running, tool) = (Instant::now(), call.tool.clone());
-                let result = on_host(call);
+                let result = if overdue { "Failed: turn expired.".into() } else { on_host(call) };
                 (tools, last_event) = (tools + running.elapsed(), Instant::now());
                 let failed = if result.starts_with("Failed:") { format!(" — {result}") } else { String::new() };
                 log("tool", format!("{} {tool} {}{failed}", self.role, secs(running.elapsed())));
@@ -244,6 +250,15 @@ while read line; do case "$line" in *abort*) echo '{"type":"agent_settled","abor
         let started = Instant::now();
         assert!(agent.turn("x", Duration::from_secs(5), &mut |_| String::new(), &mut |_| {}).unwrap_err().contains("too long"));
         assert!(started.elapsed() < Duration::from_secs(2));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stuck_abort_leaves_new_speech_for_the_next_turn() {
+        let (dir, mut agent) = fake("abort", "#!/bin/sh\nsleep 5\n", Role::Realtime);
+        agent.limit = Duration::ZERO;
+        let error = agent.turn_steered("x", Duration::from_secs(5), &mut || panic!("consumed speech after abort"), &mut |_| String::new(), &mut |_| {}).unwrap_err();
+        assert!(error.contains("did not settle"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
