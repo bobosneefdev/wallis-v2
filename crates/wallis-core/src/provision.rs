@@ -139,7 +139,7 @@ mod tests {
 
 /// Speech models the GUI can choose between: (id, label, sha256, megabytes).
 pub const STT_MODELS: [(&str, &str, &str, u32); 1] = [
-    ("parakeet-0.6b-v3-int8", "Parakeet 0.6B v3 INT8 — multilingual, CPU", "5793d0fd397c5778d2cf2126994d58e9d56b1be7c04d13c7a15bb1b4eafb16bf", 487),
+    ("parakeet-0.6b-v3-int8", "Parakeet 0.6B v3 INT8 — multilingual, CPU", "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1", 488),
 ];
 /// NeuTTS-2E's four fixed speakers and seven emotions (neuphonic/neutts-2e-q4-gguf).
 pub const TTS_VOICES: [(&str, &str); 4] = [("emily", "Emily"), ("paul", "Paul"), ("sophie", "Sophie"), ("steven", "Steven")];
